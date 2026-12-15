@@ -1,0 +1,1239 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <LittleFS.h>
+#include "time.h"
+#include "esp_system.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+float temperatureRead(void);
+#ifdef __cplusplus
+}
+#endif
+
+// Geiger-impulzus bemeneti lab (GPIO 3 - ellenorzott, mukodo bemenet)
+#define GEIGER_PIN 3
+
+// Fedelzeti teszt LED (ESP32-C3 SuperMini / Pro Mini: GPIO8)
+#define STATUS_LED_PIN 8
+const bool LED_ACTIVE_LOW = true;
+
+// Indulasi stabilizalasi kesleltetes (ms)
+const unsigned long STARTUP_DELAY_MS = 4000UL;
+
+// RadiationD-v1.1 (CAJOE) J305 / M4011 / J321 atvaltasi faktor: uSv/h = CPM * factor
+const float CPM_TO_USVH = 0.0057f;
+
+// Alapertelmezett Wi-Fi adatok
+String currentSsid = "tezst";
+String currentPass = "tezst";
+
+// Alapertelmezett eszkoznev
+String currentHostname = "Geiger-ESP32C3";
+
+// Kalibracios offset (uSv/h)
+float calibrationOffset = 0.000f;
+
+// Kiugro ertek kuszob (uSv/h) - alapertelmezett: 0.900
+float spikeThreshold = 0.900f;
+
+// Kiugro ertek eseten a LED villogasi idotartama (percben; 0 = kikapcsolva riasztasnal)
+int spikeLedMinutes = 1;
+
+// Grafikon idoszabalyozas (ora; alapertelmezett: 12, tartomany: 1..168)
+int chartHours = 12;
+
+// Ha true, detektorjel hianyaban szimulalt hattererteket ad; vegleges detektorhoz allitsd false-ra
+bool useSimulatedFallback = false;
+
+// Biztonsagos naplokeret: legfeljebb 1536 KB (1,5 MB) vagy a LittleFS particio 50%-a
+size_t maxLogBytes = 1536UL * 1024UL;
+const unsigned long LOG_ROTATION_COOLDOWN_MS = 10UL * 60UL * 1000UL;
+unsigned long lastRotationMs = 0;
+
+// Megszakitas-szamlalo (IRAM_ATTR az ESP32-C3-hoz)
+volatile uint32_t pulseCounter = 0;
+uint32_t lastCpm = 0;
+float lastDoseUsvH = 0.0f;
+
+// Nem blokkolo LED vezerles (teszt: 2 mp, kiugro ertek: spikeLedMinutes perc)
+unsigned long ledBlinkUntilMs = 0;
+unsigned long lastLedToggleMs = 0;
+bool ledPhysicalState = false;
+
+// Web szerver a 80-as porton
+WebServer server(80);
+
+// NTP szerver idosav (Magyarorszag)
+const long gmtOffset_sec = 3600;
+const int daylightOffset_sec = 3600;
+
+unsigned long bootTimeMs = 0;
+unsigned long lastMeasureTime = 0;
+unsigned long lastWindowCalcTime = 0;
+unsigned long lastPollSampleTime = 0;
+unsigned long measureCount = 0;
+unsigned long alertCount = 0;
+unsigned long uiAlertTriggerCount = 0;
+int measureIntervalMinutes = 1;
+
+String meshNotes =
+  "Regio: EU868 (868 MHz) | Antenna bekapcsolas elott felcsavarva\n"
+  "Csatornak / szobak: Nyilvanos / LongFast vagy sajat egyeztetett csatorna/szoba\n"
+  "Kapcsolattartok / Node ID-k: [Ide ird a sajat azonositokat es elerhetosegeket]\n"
+  "Talalkozasi pont / 112: [Csaladi pont es fontos telefonszamok]";
+
+bool isStartupSettled() {
+  return (millis() - bootTimeMs) >= STARTUP_DELAY_MS;
+}
+
+void IRAM_ATTR onGeigerPulse() {
+  if ((millis() - bootTimeMs) >= STARTUP_DELAY_MS) {
+    pulseCounter++;
+  }
+}
+
+unsigned long getIntervalMs() {
+  return (unsigned long)measureIntervalMinutes * 60000UL;
+}
+
+void initSafeLogQuota() {
+  size_t totalBytes = LittleFS.totalBytes();
+  if (totalBytes == 0) return;
+  size_t halfPartition = totalBytes / 2;
+  size_t cap1536KB = 1536UL * 1024UL;
+  maxLogBytes = (halfPartition < cap1536KB && halfPartition >= (128UL * 1024UL)) ? halfPartition : cap1536KB;
+}
+
+void setStatusLedPhysical(bool on) {
+  ledPhysicalState = on;
+  uint8_t level = LED_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW);
+  digitalWrite(STATUS_LED_PIN, level);
+}
+
+void startLedBlinkMs(unsigned long durationMs) {
+  if (durationMs == 0) return;
+  unsigned long now = millis();
+  unsigned long targetUntil = now + durationMs;
+  if (ledBlinkUntilMs < now || targetUntil > ledBlinkUntilMs) {
+    ledBlinkUntilMs = targetUntil;
+  }
+  if (!ledPhysicalState) {
+    lastLedToggleMs = now;
+    setStatusLedPhysical(true);
+  }
+}
+
+void triggerLedTest2Sec() {
+  startLedBlinkMs(2000UL);
+}
+
+void triggerSpikeLedAlert() {
+  if (spikeLedMinutes <= 0) return;
+  unsigned long durationMs = (unsigned long)spikeLedMinutes * 60000UL;
+  startLedBlinkMs(durationMs);
+}
+
+void updateSpikeLed() {
+  unsigned long now = millis();
+  if (now < ledBlinkUntilMs) {
+    if (now - lastLedToggleMs >= 125UL) {
+      lastLedToggleMs = now;
+      setStatusLedPhysical(!ledPhysicalState);
+    }
+  } else if (ledPhysicalState) {
+    setStatusLedPhysical(false);
+  }
+}
+
+String sanitizeHostname(String raw) {
+  String clean = "";
+  for (unsigned int i = 0; i < raw.length(); i++) {
+    char c = raw.charAt(i);
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+      clean += c;
+    } else if (c == ' ' || c == '_') {
+      clean += '-';
+    }
+  }
+  while (clean.startsWith("-")) clean.remove(0, 1);
+  while (clean.endsWith("-")) clean.remove(clean.length() - 1);
+  if (clean.length() > 32) clean = clean.substring(0, 32);
+  if (clean.length() == 0) clean = "Geiger-ESP32C3";
+  return clean;
+}
+
+String escapeHtml(String s) {
+  s.replace("&", "&amp;");
+  s.replace("<", "&lt;");
+  s.replace(">", "&gt;");
+  s.replace("\"", "&quot;");
+  return s;
+}
+
+String escapeJson(String s) {
+  s.replace("\\", "\\\\");
+  s.replace("\"", "\\\"");
+  s.replace("\n", "\\n");
+  s.replace("\r", "");
+  return s;
+}
+
+void sendChunk(const char* txt) {
+  server.sendContent(txt);
+  yield();
+}
+
+void sendChunk(const String& txt) {
+  server.sendContent(txt);
+  yield();
+}
+
+String getResetReasonText() {
+  esp_reset_reason_t r = esp_reset_reason();
+  switch (r) {
+    case ESP_RST_POWERON: return "Power-on reset";
+    case ESP_RST_EXT: return "External pin reset";
+    case ESP_RST_SW: return "Software reset";
+    case ESP_RST_PANIC: return "Exception / Panic";
+    case ESP_RST_INT_WDT: return "Interrupt watchdog";
+    case ESP_RST_TASK_WDT: return "Task watchdog";
+    case ESP_RST_WDT: return "Other watchdog";
+    case ESP_RST_DEEPSLEEP: return "Deep sleep wake";
+    case ESP_RST_BROWNOUT: return "Brownout (feszultsegeses)";
+    case ESP_RST_SDIO: return "SDIO reset";
+    default: return "Unknown reset";
+  }
+}
+
+void loadConfig() {
+  if (LittleFS.exists("/wifi.txt")) {
+    File f = LittleFS.open("/wifi.txt", "r");
+    if (f) {
+      currentSsid = f.readStringUntil('\n');
+      currentPass = f.readStringUntil('\n');
+      currentSsid.trim();
+      currentPass.trim();
+      f.close();
+    }
+  }
+}
+
+void saveConfig(String s, String p) {
+  File f = LittleFS.open("/wifi.txt", "w");
+  if (f) {
+    f.println(s);
+    f.println(p);
+    f.close();
+  }
+}
+
+void loadHostname() {
+  if (LittleFS.exists("/hostname.txt")) {
+    File f = LittleFS.open("/hostname.txt", "r");
+    if (f) {
+      String h = f.readStringUntil('\n');
+      h.trim();
+      if (h.length() > 0) {
+        currentHostname = sanitizeHostname(h);
+      }
+      f.close();
+    }
+  }
+}
+
+void saveHostname(String h) {
+  File f = LittleFS.open("/hostname.txt", "w");
+  if (f) {
+    f.println(sanitizeHostname(h));
+    f.close();
+  }
+}
+
+void loadInterval() {
+  if (LittleFS.exists("/interval.txt")) {
+    File f = LittleFS.open("/interval.txt", "r");
+    if (f) {
+      int val = f.readStringUntil('\n').toInt();
+      if (val >= 1 && val <= 1440) {
+        measureIntervalMinutes = val;
+      }
+      f.close();
+    }
+  }
+}
+
+void saveInterval(int minutes) {
+  File f = LittleFS.open("/interval.txt", "w");
+  if (f) {
+    f.println(minutes);
+    f.close();
+  }
+}
+
+void loadOffset() {
+  if (LittleFS.exists("/offset.txt")) {
+    File f = LittleFS.open("/offset.txt", "r");
+    if (f) {
+      String line = f.readStringUntil('\n');
+      line.trim();
+      line.replace(',', '.');
+      if (line.length() > 0) {
+        float val = line.toFloat();
+        if (!isnan(val) && val >= -50.0f && val <= 50.0f) {
+          calibrationOffset = val;
+        }
+      }
+      f.close();
+    }
+  }
+}
+
+void saveOffset(float val) {
+  File f = LittleFS.open("/offset.txt", "w");
+  if (f) {
+    f.println(val, 3);
+    f.close();
+  }
+}
+
+void loadThreshold() {
+  if (LittleFS.exists("/threshold.txt")) {
+    File f = LittleFS.open("/threshold.txt", "r");
+    if (f) {
+      String line = f.readStringUntil('\n');
+      line.trim();
+      line.replace(',', '.');
+      if (line.length() > 0) {
+        float val = line.toFloat();
+        if (!isnan(val) && val >= 0.0f && val <= 1000.0f) {
+          spikeThreshold = val;
+        }
+      }
+      f.close();
+    }
+  }
+}
+
+void saveThreshold(float val) {
+  File f = LittleFS.open("/threshold.txt", "w");
+  if (f) {
+    f.println(val, 3);
+    f.close();
+  }
+}
+
+void loadLedMinutes() {
+  if (LittleFS.exists("/led_minutes.txt")) {
+    File f = LittleFS.open("/led_minutes.txt", "r");
+    if (f) {
+      int val = f.readStringUntil('\n').toInt();
+      if (val >= 0 && val <= 1440) {
+        spikeLedMinutes = val;
+      }
+      f.close();
+    }
+  }
+}
+
+void saveLedMinutes(int minutes) {
+  File f = LittleFS.open("/led_minutes.txt", "w");
+  if (f) {
+    f.println(minutes);
+    f.close();
+  }
+}
+
+void loadChartHours() {
+  if (LittleFS.exists("/chart_hours.txt")) {
+    File f = LittleFS.open("/chart_hours.txt", "r");
+    if (f) {
+      int val = f.readStringUntil('\n').toInt();
+      if (val >= 1 && val <= 168) {
+        chartHours = val;
+      }
+      f.close();
+    }
+  }
+}
+
+void saveChartHours(int hours) {
+  File f = LittleFS.open("/chart_hours.txt", "w");
+  if (f) {
+    f.println(hours);
+    f.close();
+  }
+}
+
+void loadMeshNotes() {
+  if (LittleFS.exists("/mesh_notes.txt")) {
+    File f = LittleFS.open("/mesh_notes.txt", "r");
+    if (f) {
+      meshNotes = f.readString();
+      f.close();
+    }
+  }
+}
+
+void saveMeshNotes(String notes) {
+  if (notes.length() > 2500) notes = notes.substring(0, 2500);
+  meshNotes = notes;
+  File f = LittleFS.open("/mesh_notes.txt", "w");
+  if (f) {
+    f.print(meshNotes);
+    f.close();
+  }
+}
+
+String getFormattedTime() {
+  time_t now;
+  struct tm timeinfo;
+  time(&now);
+  localtime_r(&now, &timeinfo);
+  if (timeinfo.tm_year < (2020 - 1900)) return "N/A";
+  char timeStringBuff[50];
+  strftime(timeStringBuff, sizeof(timeStringBuff), "%Y-%m-%d %H:%M:%S", &timeinfo);
+  return String(timeStringBuff);
+}
+
+void updateGeigerRate() {
+  if (!isStartupSettled()) {
+    noInterrupts();
+    pulseCounter = 0;
+    interrupts();
+    return;
+  }
+
+  unsigned long nowMs = millis();
+  if (lastWindowCalcTime == 0) {
+    lastWindowCalcTime = nowMs;
+    return;
+  }
+  unsigned long elapsedMs = nowMs - lastWindowCalcTime;
+  if (elapsedMs < 5000UL) return;
+
+  noInterrupts();
+  uint32_t pulses = pulseCounter;
+  pulseCounter = 0;
+  interrupts();
+
+  lastWindowCalcTime = nowMs;
+  float minutesElapsed = (float)elapsedMs / 60000.0f;
+  uint32_t estCpm = (minutesElapsed > 0.0f) ? (uint32_t)round((float)pulses / minutesElapsed) : 0;
+  lastCpm = estCpm;
+
+  if (pulses > 0 || !useSimulatedFallback) {
+    float dose = ((float)estCpm * CPM_TO_USVH) + calibrationOffset;
+    if (dose < 0.0f) dose = 0.0f;
+    lastDoseUsvH = dose;
+  } else {
+    int jitter = random(-30, 61);
+    float dose = 0.155f + (jitter / 1000.0f) + calibrationOffset;
+    if (dose < 0.0f) dose = 0.0f;
+    lastDoseUsvH = dose;
+  }
+}
+
+float readRadiationUsvH() {
+  updateGeigerRate();
+  return lastDoseUsvH;
+}
+
+void trimOldest20PercentIfNeeded() {
+  if (!LittleFS.exists("/sugarzas.csv")) return;
+
+  unsigned long nowMs = millis();
+  if (lastRotationMs != 0 && (nowMs - lastRotationMs < LOG_ROTATION_COOLDOWN_MS)) {
+    return;
+  }
+
+  File src = LittleFS.open("/sugarzas.csv", "r");
+  if (!src) return;
+
+  size_t fileSize = src.size();
+  size_t triggerBytes = (maxLogBytes * 98UL) / 100UL;
+  if (fileSize < triggerBytes || fileSize < 128) {
+    src.close();
+    return;
+  }
+
+  size_t totalFs = LittleFS.totalBytes();
+  size_t usedFs = LittleFS.usedBytes();
+  size_t freeFs = (totalFs >= usedFs) ? (totalFs - usedFs) : 0;
+  size_t keepTargetBytes = (fileSize * 80UL) / 100UL;
+  if (freeFs < keepTargetBytes + 16384UL) {
+    src.close();
+    return;
+  }
+
+  size_t dropTargetBytes = (fileSize * 20UL) / 100UL;
+  src.seek(dropTargetBytes, SeekSet);
+  while (src.available()) {
+    char ch = src.read();
+    if (ch == '\n') break;
+    yield();
+  }
+
+  if (!src.available()) {
+    src.close();
+    return;
+  }
+
+  File tmp = LittleFS.open("/sugarzas.tmp", "w");
+  if (!tmp) {
+    src.close();
+    return;
+  }
+
+  tmp.println("Idobelyeg;Dose_uSv_h;Flag");
+
+  uint8_t buf[256];
+  size_t copiedBytes = 0;
+  while (src.available()) {
+    int n = src.read(buf, sizeof(buf));
+    if (n > 0) {
+      size_t written = tmp.write(buf, (size_t)n);
+      copiedBytes += written;
+      if (written != (size_t)n) {
+        tmp.close();
+        src.close();
+        LittleFS.remove("/sugarzas.tmp");
+        return;
+      }
+    }
+    yield();
+  }
+
+  src.close();
+  tmp.close();
+
+  if (copiedBytes == 0) {
+    LittleFS.remove("/sugarzas.tmp");
+    return;
+  }
+
+  LittleFS.remove("/sugarzas.csv");
+  if (!LittleFS.rename("/sugarzas.tmp", "/sugarzas.csv")) {
+    return;
+  }
+
+  lastRotationMs = nowMs;
+}
+
+bool appendDoseRecord(float dose, bool forceAlertOnly = false) {
+  if (!isStartupSettled()) return false;
+  if (isnan(dose)) return false;
+
+  trimOldest20PercentIfNeeded();
+
+  bool isHigh = forceAlertOnly || (dose >= spikeThreshold);
+  String timestamp = getFormattedTime();
+  String record = timestamp + ";" + String(dose, 3);
+  if (isHigh) {
+    record += ";HIGH";
+  }
+  record += "\n";
+
+  File file = LittleFS.open("/sugarzas.csv", "a");
+  if (!file) return false;
+  file.print(record);
+  file.close();
+  measureCount++;
+  if (isHigh) {
+    alertCount++;
+    uiAlertTriggerCount++;
+    triggerSpikeLedAlert();
+  }
+  Serial.print("CPM: ");
+  Serial.print(lastCpm);
+  Serial.print(" | Meres mentve: ");
+  Serial.print(record);
+  return true;
+}
+
+bool logMeasurement() {
+  if (!isStartupSettled()) return false;
+  float dose = readRadiationUsvH();
+  return appendDoseRecord(dose, false);
+}
+
+void checkContinuousStream() {
+  if (!isStartupSettled()) return;
+  unsigned long nowMs = millis();
+  if (nowMs - lastPollSampleTime < 2500UL) return;
+  lastPollSampleTime = nowMs;
+
+  float liveDose = readRadiationUsvH();
+  if (!isnan(liveDose) && liveDose >= spikeThreshold) {
+    lastMeasureTime = nowMs;
+    appendDoseRecord(liveDose, false);
+  }
+}
+
+void handleManifest() {
+  String manifest = "{\"name\":\"";
+  manifest += currentHostname + " - Geiger\",\"short_name\":\"" + currentHostname;
+  manifest += "\",\"start_url\":\"/\",\"scope\":\"/\",\"display\":\"standalone\",\"background_color\":\"#121417\",\"theme_color\":\"#007BFF\",\"icons\":[{\"src\":\"/icon.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\",\"purpose\":\"any\"}]}";
+  server.send(200, "application/manifest+json; charset=utf-8", manifest);
+}
+
+void handleIcon() {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "image/svg+xml", "");
+  sendChunk("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect width='128' height='128' rx='24' fill='#007BFF'/><circle cx='64' cy='64' r='12' fill='#ffffff'/><path d='M64 20 A44 44 0 0 1 102 42 L78 56 A16 16 0 0 0 64 48 Z' fill='#ffdd00'/><path d='M26 42 A44 44 0 0 1 64 20 L64 48 A16 16 0 0 0 50 56 Z' fill='#ffdd00'/><path d='M64 108 A44 44 0 0 1 26 86 L50 72 A16 16 0 0 0 64 80 Z' fill='#ffdd00'/></svg>");
+  server.sendContent("");
+}
+
+void handlePing() {
+  bool connected = (WiFi.status() == WL_CONNECTED);
+  int rssi = connected ? WiFi.RSSI() : -127;
+  String activeSsid = connected ? WiFi.SSID() : currentSsid;
+  String json = "{\"count\":" + String(measureCount) +
+                ",\"alerts\":" + String(alertCount) +
+                ",\"uiAlert\":" + String(uiAlertTriggerCount) +
+                ",\"threshold\":" + String(spikeThreshold, 3) +
+                ",\"cpm\":" + String(lastCpm) +
+                ",\"ledMinutes\":" + String(spikeLedMinutes) +
+                ",\"chartHours\":" + String(chartHours) +
+                ",\"wifiConnected\":" + String(connected ? "true" : "false") +
+                ",\"rssi\":" + String(rssi) +
+                ",\"ssid\":\"" + escapeJson(activeSsid) + "\"}";
+  server.send(200, "application/json", json);
+}
+
+void streamHeadAndStyle(const String& titleText) {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html; charset=utf-8", "");
+  sendChunk("<!DOCTYPE html><html lang='hu'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1.0'>");
+  sendChunk("<meta name='theme-color' content='#007BFF'><link rel='manifest' href='/manifest.json'><title>");
+  sendChunk(escapeHtml(titleText));
+  sendChunk("</title><style>");
+  sendChunk("body{font-family:Arial,sans-serif;background-color:#121417;color:#e6e8eb;margin:0;padding:14px;transition:background-color .2s,color .2s;}");
+  sendChunk("body.light{background-color:#f4f4f9;color:#111;}");
+  sendChunk(".card{background:#1c2026;padding:16px 18px;border-radius:10px;border:1px solid #2b303a;box-shadow:0 2px 10px rgba(0,0,0,.35);}");
+  sendChunk("body.light .card{background:#fff;color:#111;border-color:#e2e6ea;box-shadow:0 0 8px rgba(0,0,0,.08);}");
+  sendChunk(".grid-3{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:14px;}");
+  sendChunk("input,textarea{padding:8px 10px;border:1px solid #3c4350;border-radius:6px;background:#262b33;color:#e6e8eb;font-family:Arial,sans-serif;}");
+  sendChunk("body.light input,body.light textarea{background:#fff;color:#111;border-color:#ccc;}");
+  sendChunk("button{border:none;border-radius:6px;cursor:pointer;font-family:Arial,sans-serif;}");
+  sendChunk("table{width:100%;border-collapse:collapse;font-size:14px;}th,td{padding:8px 10px;border-bottom:1px solid #2e3440;text-align:left;}");
+  sendChunk("body.light th,body.light td{border-bottom-color:#e2e6ea;}");
+  sendChunk("ul.spike-list,ul.guide-list{margin:6px 0 0 0;padding-left:18px;font-size:14px;line-height:1.55;}ul.spike-list{max-height:220px;overflow-y:auto;}");
+  sendChunk(".quick-box{display:none;background:#2b2412;color:#f7e5a6;border-left:5px solid #fd7e14;padding:12px 14px;border-radius:6px;margin-top:10px;line-height:1.5;}");
+  sendChunk("body.light .quick-box{background:#fff8e1;color:#111;}");
+  sendChunk(".sig-badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-weight:bold;font-size:12px;color:#fff;}");
+  sendChunk(".sig-good{background:#28a745;}.sig-mid{background:#e0a800;color:#111;}.sig-bad{background:#dc3545;}");
+  sendChunk(".prog-wrap{width:100%;height:10px;background:#2a303a;border-radius:999px;overflow:hidden;margin:8px 0;}");
+  sendChunk(".prog-fill{height:100%;background:#e6edf3;border-radius:999px;}");
+  sendChunk("#alertBanner{display:none;position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:9999;background:#dc3545;color:#fff;padding:14px 24px;border-radius:8px;font-weight:bold;font-size:16px;box-shadow:0 6px 22px rgba(220,53,69,.55);border:2px solid #ffdd00;text-align:center;max-width:92vw;}");
+  sendChunk("</style>");
+}
+
+void streamClassificationTable() {
+  sendChunk("<div class='card' style='width:98%;max-width:1600px;margin:0 auto 12px auto;box-sizing:border-box;'>");
+  sendChunk("<h3 style='margin:0 0 8px 0;'>Sugárzási szintek tájékoztató besorolása</h3>");
+  sendChunk("<table><thead><tr><th>Kategória</th><th>Tartomány (µSv/h)</th><th>Jelentése (szabadtéri mérésnél)</th></tr></thead><tbody>");
+  sendChunk("<tr><td><b style='color:#28a745;'>Normál</b></td><td>0,00 – 0,30 µSv/h</td><td>Megszokott természetes környezeti háttér, külön teendő nincs.</td></tr>");
+  sendChunk("<tr><td><b style='color:#fd7e14;'>Átlag felett</b></td><td>0,30 – 1,00 µSv/h</td><td>Átlag feletti érték, érdemes rövid időn belül újra ellenőrizni a mérést.</td></tr>");
+  sendChunk("<tr><td><b style='color:#dc3545;'>Magas</b></td><td>1,00 – 10,00 µSv/h</td><td>Jelentősen emelkedett sugárzási szint: érdemes odébb húzódni a szokatlan környezeti terheléstől, és figyelni, változik-e az érték.</td></tr>");
+  sendChunk("<tr><td><b style='color:#b00020;'>Kritikus</b></td><td>&gt; 10,00 µSv/h</td><td>Szabadtéren kritikus szint: azonnal menjenek zárt helyre, és minél kevesebbet tartózkodjanak kint!</td></tr>");
+  sendChunk("</tbody></table></div>");
+}
+
+void streamAlarmAndBannerScript() {
+  sendChunk("let audioCtx = null; let bannerTimer = null;");
+  sendChunk("function ensureAudio(){ if(!audioCtx){ const C=window.AudioContext||window.webkitAudioContext; if(C) audioCtx=new C(); } if(audioCtx && audioCtx.state==='suspended'){ audioCtx.resume().catch(()=>{}); } return audioCtx; }");
+  sendChunk("document.addEventListener('pointerdown', ()=>{ ensureAudio(); }, {once:false});");
+  sendChunk("function playSirenAlarm(){ const ctx=ensureAudio(); if(!ctx) return; const now=ctx.currentTime; const o1=ctx.createOscillator(); const o2=ctx.createOscillator(); const g=ctx.createGain(); o1.type='sawtooth'; o2.type='square'; const dur=1.6; const steps=4; for(let i=0;i<steps;i++){ const t0=now+(i*dur)/steps; const t1=t0+(dur/steps)*0.5; const t2=now+((i+1)*dur)/steps; o1.frequency.setValueAtTime(520,t0); o1.frequency.linearRampToValueAtTime(1380,t1); o1.frequency.linearRampToValueAtTime(520,t2); o2.frequency.setValueAtTime(540,t0); o2.frequency.linearRampToValueAtTime(1410,t1); o2.frequency.linearRampToValueAtTime(540,t2); } g.gain.setValueAtTime(0.001,now); g.gain.exponentialRampToValueAtTime(0.32,now+0.05); g.gain.setValueAtTime(0.32,now+dur-0.1); g.gain.exponentialRampToValueAtTime(0.001,now+dur); o1.connect(g); o2.connect(g); g.connect(ctx.destination); o1.start(now); o2.start(now); o1.stop(now+dur+0.02); o2.stop(now+dur+0.02); }");
+  sendChunk("function showScreenWarning(msgText, withSound){ const b=document.getElementById('alertBanner'); if(b){ b.innerText=msgText||'KIUGRÓ SUGÁRZÁSI ÉRTÉK ÉSZLELVE!'; b.style.display='block'; if(bannerTimer) clearTimeout(bannerTimer); bannerTimer=setTimeout(()=>{ b.style.display='none'; },2000); } if(withSound) playSirenAlarm(); }");
+}
+
+void handleRoot() {
+  streamHeadAndStyle(currentHostname + " - Sugárzásmérő");
+  sendChunk("<script src='https://cdn.jsdelivr.net/npm/chart.js'></script></head><body>");
+  sendChunk("<div id='alertBanner'>KIUGRÓ SUGÁRZÁSI ÉRTÉK ÉSZLELVE!</div>");
+  sendChunk("<div style='width:98%;max-width:1600px;margin:0 auto 12px auto;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;box-sizing:border-box;'>");
+  sendChunk("<div class='card' style='padding:14px 16px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:center;text-align:center;'>");
+  sendChunk("<div style='border-right:1px solid rgba(128,128,128,0.25);padding-right:8px;'><h4 style='margin:0 0 4px 0;color:#fd7e14;font-size:14px;'>Aktuális</h4><span id='currVal' style='font-size:clamp(16px,2.1vw,22px);font-weight:bold;display:block;word-break:break-word;'>-- µSv/h</span></div>");
+  sendChunk("<div style='padding-left:8px;'><h4 style='margin:0 0 4px 0;color:#28a745;font-size:14px;'>Napi Átlag</h4><span id='avgVal' style='font-size:clamp(16px,2.1vw,22px);font-weight:bold;display:block;word-break:break-word;'>-- µSv/h</span></div>");
+  sendChunk("</div>");
+  sendChunk("<div class='card' style='padding:14px 16px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:center;text-align:center;'>");
+  sendChunk("<div style='border-right:1px solid rgba(128,128,128,0.25);padding-right:8px;'><h4 style='margin:0 0 4px 0;color:#007BFF;font-size:14px;'>Napi Minimum</h4><span id='minVal' style='font-size:clamp(16px,2.1vw,22px);font-weight:bold;display:block;word-break:break-word;'>-- µSv/h</span></div>");
+  sendChunk("<div style='padding-left:8px;'><h4 style='margin:0 0 4px 0;color:#dc3545;font-size:14px;'>Napi Maximum</h4><span id='maxVal' style='font-size:clamp(16px,2.1vw,22px);font-weight:bold;display:block;word-break:break-word;'>-- µSv/h</span></div>");
+  sendChunk("</div>");
+  sendChunk("</div>");
+
+  sendChunk("<div class='card' style='width:98%;max-width:1600px;margin:auto auto 12px auto;box-sizing:border-box;'>");
+  sendChunk("<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:10px;'>");
+  sendChunk("<h3 style='margin:0;'>Sugárzás Alakulás (<span id='windowTitle'>Utolsó " + String(chartHours) + " óra</span>)</h3>");
+  sendChunk("<div><button onclick='changeWindow(1)' style='padding:8px 15px;background:#6c757d;color:white;border-radius:4px;margin-right:5px;'>Régebbi (" + String(chartHours) + " óra)</button>");
+  sendChunk("<button onclick='changeWindow(-1)' style='padding:8px 15px;background:#6c757d;color:white;border-radius:4px;'>Újabb (" + String(chartHours) + " óra)</button></div></div>");
+  sendChunk("<div style='position:relative;height:420px;width:100%;'><canvas id='radChart'></canvas></div></div>");
+
+  streamClassificationTable();
+
+  sendChunk("<div style='width:98%;max-width:1600px;margin:0 auto 10px auto;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;'>");
+  sendChunk("<div style='display:flex;gap:10px;flex-wrap:wrap;'>");
+  sendChunk("<button onclick=\"window.location.href='/settings'\" style='padding:9px 16px;background:#007BFF;color:white;font-size:14px;font-weight:bold;'>Menü</button>");
+  sendChunk("<button onclick=\"window.location.href='/guide'\" style='padding:9px 16px;background:#17a2b8;color:white;font-size:14px;font-weight:bold;'>Kézikönyv</button></div>");
+  sendChunk("<div style='display:flex;gap:10px;flex-wrap:wrap;'>");
+  sendChunk("<button id='themeBtn' onclick='toggleTheme()' style='padding:9px 16px;background:#495057;color:white;font-size:14px;'>Világos mód</button>");
+  sendChunk("<button id='fsBtn' onclick='toggleFullscreen()' style='padding:9px 16px;background:#343a40;color:white;font-size:14px;'>Teljes képernyő</button></div></div>");
+
+  sendChunk("<script>let allRecords=[]; let pageOffset=0; let myChart=null; let lastKnownCount=null; let lastKnownAlerts=null; let lastKnownUiAlert=null;");
+  streamAlarmAndBannerScript();
+  sendChunk("function isLight(){return localStorage.getItem('geigerLightMode')==='1';}");
+  sendChunk("function applyTheme(){const l=isLight();document.body.classList.toggle('light',l);const b=document.getElementById('themeBtn');if(b)b.innerText=l?'Sötét mód':'Világos mód';}");
+  sendChunk("function toggleTheme(){localStorage.setItem('geigerLightMode',isLight()?'0':'1');applyTheme();renderChartAndStats();}");
+  sendChunk("function toggleFullscreen(){ensureAudio();if(!document.fullscreenElement){document.documentElement.requestFullscreen().catch(()=>{});}else if(document.exitFullscreen){document.exitFullscreen().catch(()=>{});}}");
+  sendChunk("document.addEventListener('fullscreenchange',()=>{const b=document.getElementById('fsBtn');if(b)b.innerText=document.fullscreenElement?'Kilépés teljes képernyőből':'Teljes képernyő';});");
+  sendChunk("function changeWindow(dir){pageOffset+=dir;if(pageOffset<0)pageOffset=0;renderChartAndStats();}");
+  sendChunk("function loadMeasurements(){return fetch('/data.csv').then(r=>r.text()).then(t=>{const lines=t.trim().split('\\n').slice(1);allRecords=[];lines.forEach(l=>{const p=l.split(';');if(p.length>=2){const v=parseFloat(p[1]);const h=p.length>=3&&p[2].trim()==='HIGH';if(!isNaN(v))allRecords.push({time:p[0],val:v,high:h});}});if(allRecords.length>0){const last=allRecords[allRecords.length-1];document.getElementById('currVal').innerText=last.val.toFixed(3)+' µSv/h'+(last.high?' (HIGH)':'');const td=new Date().toISOString().split('T')[0];const tRec=allRecords.filter(r=>r.time.startsWith(td));const sc=tRec.length>0?tRec:allRecords;const vals=sc.map(r=>r.val);document.getElementById('minVal').innerText=Math.min(...vals).toFixed(3)+' µSv/h';document.getElementById('maxVal').innerText=Math.max(...vals).toFixed(3)+' µSv/h';document.getElementById('avgVal').innerText=(vals.reduce((a,b)=>a+b,0)/vals.length).toFixed(3)+' µSv/h';}renderChartAndStats();});}");
+  sendChunk("function renderChartAndStats(){if(allRecords.length===0)return;const chHours=" + String(chartHours) + ";const win=chHours*3600*1000;const latest=new Date(allRecords[allRecords.length-1].time.replace(' ','T')).getTime();const endT=latest-(pageOffset*win);const startT=endT-win;let labels=[];let data=[];let cols=[];allRecords.forEach(r=>{const t=new Date(r.time.replace(' ','T')).getTime();if(t>=startT&&t<=endT){labels.push(r.time);data.push(r.val);cols.push(r.high?'#dc3545':'#e6b800');}});document.getElementById('windowTitle').innerText=pageOffset===0?`Utolsó ${chHours} óra`:`Múltbeli időszak (-${pageOffset*chHours} óra)`;const l=isLight();const tc=l?'#444':'#cfd4dc';const gc=l?'rgba(0,0,0,0.08)':'rgba(255,255,255,0.12)';const ctx=document.getElementById('radChart').getContext('2d');if(myChart)myChart.destroy();myChart=new Chart(ctx,{type:'line',data:{labels:labels,datasets:[{label:'Sugárzás (µSv/h)',data:data,borderColor:'#e6b800',backgroundColor:'rgba(255,221,0,0.2)',pointBackgroundColor:cols,pointRadius:4,borderWidth:2,fill:true,tension:0.1}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{labels:{color:tc}}},scales:{x:{ticks:{color:tc},grid:{color:gc}},y:{min:0,suggestedMax:1.2,ticks:{color:tc},grid:{color:gc}}}}});}");
+  sendChunk("function pollNewMeasurement(){fetch('/ping').then(r=>r.json()).then(d=>{if(lastKnownCount===null){lastKnownCount=d.count;lastKnownAlerts=d.alerts;lastKnownUiAlert=d.uiAlert;}else{const s=(lastKnownAlerts!==null&&d.alerts>lastKnownAlerts);const m=(lastKnownUiAlert!==null&&d.uiAlert>lastKnownUiAlert);if(d.count!==lastKnownCount){lastKnownCount=d.count;loadMeasurements().then(()=>{if(pageOffset===0)renderChartAndStats();});}if(s){lastKnownAlerts=d.alerts;showScreenWarning('KIUGRÓ SUGÁRZÁSI ÉRTÉK ÉSZLELVE!',true);}if(m){lastKnownUiAlert=d.uiAlert;showScreenWarning('TESZT FIGYELMEZTETÉS (2 mp)',false);}}}).catch(()=>{});}");
+  sendChunk("applyTheme();loadMeasurements();pollNewMeasurement();setInterval(pollNewMeasurement,3000);</script></body></html>");
+  server.sendContent("");
+}
+
+void handleGuide() {
+  streamHeadAndStyle(currentHostname + " - Kézikönyv és Tudástár (112)");
+  sendChunk("<style>");
+  sendChunk(".cat-bar{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;}");
+  sendChunk(".cat-btn{padding:8px 12px;border-radius:6px;font-size:13px;font-weight:bold;background:#2a303a;color:#e6e8eb;}");
+  sendChunk(".cat-btn.active{background:#007BFF;color:#fff;outline:2px solid #ffdd00;}");
+  sendChunk(".chap-sec{display:none;}.chap-sec.active{display:block;}");
+  sendChunk(".chap-block{margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid rgba(128,128,128,0.25);}");
+  sendChunk(".chap-block:last-child{border-bottom:none;margin-bottom:0;padding-bottom:0;}");
+  sendChunk(".chap-block h4{margin:0 0 6px 0;font-size:15px;}");
+  sendChunk(".sub-h{margin:8px 0 4px 0;font-size:13px;font-weight:bold;opacity:0.9;}");
+  sendChunk("</style></head><body>");
+
+  sendChunk("<div style='width:98%;max-width:1240px;margin:0 auto 14px auto;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;'>");
+  sendChunk("<h2 style='margin:0;'>Kézikönyv és Tudástár (112)</h2>");
+  sendChunk("<div style='display:flex;gap:10px;flex-wrap:wrap;'>");
+  sendChunk("<button onclick=\"window.location.href='/'\" style='padding:9px 16px;background:#007BFF;color:white;font-size:14px;font-weight:bold;'>Kezdőképernyő</button>");
+  sendChunk("<button onclick=\"window.location.href='/settings'\" style='padding:9px 16px;background:#6c757d;color:white;font-size:14px;font-weight:bold;'>Menü</button></div></div>");
+
+  sendChunk("<div style='width:98%;max-width:1240px;margin:0 auto;display:flex;flex-direction:column;gap:14px;'>");
+
+  // Mit tegyek, ha...?
+  sendChunk("<div class='card'><h3 style='margin:0 0 4px 0;'>Mit tegyek, ha...? (Interaktív segéd)</h3>");
+  sendChunk("<div style='display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;'>");
+  sendChunk("<button onclick=\"showQuick('power_net')\" style='padding:8px 11px;background:#fd7e14;color:#fff;font-size:13px;font-weight:bold;'>Elment az áram és nincs net</button>");
+  sendChunk("<button onclick=\"showQuick('rad_meter')\" style='padding:8px 11px;background:#dc3545;color:#fff;font-size:13px;font-weight:bold;'>Sugárzást jelez a mérőműszer</button>");
+  sendChunk("<button onclick=\"showQuick('no_water')\" style='padding:8px 11px;background:#007BFF;color:#fff;font-size:13px;font-weight:bold;'>Nincs vezetékes ivóvíz</button>");
+  sendChunk("<button onclick=\"showQuick('flood')\" style='padding:8px 11px;background:#0d6efd;color:#fff;font-size:13px;font-weight:bold;'>Árvíz közeledik</button>");
+  sendChunk("<button onclick=\"showQuick('co_alarm')\" style='padding:8px 11px;background:#6f42c1;color:#fff;font-size:13px;font-weight:bold;'>Megszólalt a CO-riasztó</button>");
+  sendChunk("<button onclick=\"showQuick('no_mobile')\" style='padding:8px 11px;background:#495057;color:#fff;font-size:13px;font-weight:bold;'>Napok óta nincs mobilhálózat</button>");
+  sendChunk("<button onclick=\"showQuick('home_fire')\" style='padding:8px 11px;background:#b00020;color:#fff;font-size:13px;font-weight:bold;'>Tűz ütött ki a lakásban</button>");
+  sendChunk("<button onclick=\"showQuick('hide')\" style='padding:8px 11px;background:#6c757d;color:#fff;font-size:13px;'>Elrejt</button>");
+  sendChunk("</div><div id='quickBox' class='quick-box'></div></div>");
+
+  // Temakorok kategoriak szerint
+  sendChunk("<div class='card'><h3 style='margin:0 0 4px 0;'>Témakörök kategóriák szerint</h3>");
+  sendChunk("<div style='font-size:13px;opacity:0.85;margin-bottom:6px;'>Válassz kategóriát a részletes fejezetek megjelenítéséhez:</div>");
+  sendChunk("<div class='cat-bar'>");
+  sendChunk("<button class='cat-btn active' onclick=\"showChap('cat_emerg', this)\">Vészhelyzetek (7–9)</button>");
+  sendChunk("<button class='cat-btn' onclick=\"showChap('cat_self', this)\">Otthoni önellátás (10, 12, 18)</button>");
+  sendChunk("<button class='cat-btn' onclick=\"showChap('cat_comm', this)\">Kommunikáció &amp; Tech (14–16, 19)</button>");
+  sendChunk("<button class='cat-btn' onclick=\"showChap('cat_prep', this)\">Felkészülés &amp; Evakuáció (6, 11, 20)</button>");
+  sendChunk("<button class='cat-btn' onclick=\"showChap('cat_shop', this)\">Kisbolti útmutató (13)</button>");
+  sendChunk("<button class='cat-btn' onclick=\"showChap('cat_adv', this)\">Haladó tudástár (16–20)</button>");
+  sendChunk("<button class='cat-btn' onclick=\"showChap('cat_all', this)\">Mind (6–20)</button>");
+  sendChunk("</div>");
+
+  // 7-9: Veszhelyzetek
+  sendChunk("<div id='cat_emerg' class='chap-sec active' style='margin-top:14px;'>");
+  sendChunk("<div class='chap-block'><h4 style='color:#ff6b6b;'>Sugárzási vészhelyzet és mérőműszer-riasztás</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Elzárkózás és menedékhely:</b> Menj be a legközelebbi masszív épületbe (pincébe vagy ablakoktól távoli belső térbe), csukd be az ablakokat és ajtókat, és állítsd le a külső levegőt beszívó szellőztetést, ha biztonságosan megtehető. Maradj bent a hatósági utasításig; ne indulj el veszélyes területre gyógyszerért vagy kálium-jodidért.</li>");
+  sendChunk("<li><b>Szennyeződés csökkentése:</b> Ha kint voltál, óvatosan vedd le a külső ruharéteget, tedd zárható zsákba, majd mosakodj meg szappannal és vízzel (ne dörzsöld erősen a bőröd).</li>");
+  sendChunk("<li><b>Kettős megközelítés:</b> Egy kiugró mérési érték lehet természetes háttér-ingadozás vagy műszerhiba is; külön kezeld a mérőműszer riasztását és a hivatalosan bejelentett nukleáris vagy radiológiai vészhelyzetet (<b>112</b>, VÉSZ, katasztrófavédelem).</li>");
+  sendChunk("</ul></div>");
+
+  sendChunk("<div class='chap-block'><h4 style='color:#4dabf7;'>7. Elsősegélynyújtás és egészségügyi vészhelyzetek</h4>");
+  sendChunk("<div class='sub-h'>7.1. Segélyhívás és helyszínfelmérés</div><ul class='guide-list'>");
+  sendChunk("<li><b>112 hívása:</b> Életveszély, eszméletvesztés, erős vérzés, mellkasi fájdalom, féloldali bénulás/beszédzavar vagy légzési elégtelenség esetén azonnal hívd a <b>112</b>-t. Add meg a pontos címet/GPS-koordinátát, a sérültek számát és állapotát, és ne bontsd a vonalat a diszpécser engedélye előtt.</li>");
+  sendChunk("<li><b>Saját biztonság:</b> Áramütés, közlekedési baleset, vegyi anyag vagy füst közelében csak akkor lépj oda, ha a környezet biztonságos; vészvillogóval, elakadásjelzővel és jól látható ruházattal előzd meg a másodlagos balesetet.</li>");
+  sendChunk("</ul><div class='sub-h'>7.2. Eszméletlenség, vérzés, égés, törés és sokk</div><ul class='guide-list'>");
+  sendChunk("<li><b>Légzés és stabil oldalfekvés:</b> Rázd meg óvatosan a vállát, szólítsd meg, és hajtsd hátra a fejét (állkiemeléssel) a légút szabaddá tételéhez. Ha van normális légzés, de eszméletlen, helyezd stabil oldalfekvésbe, és figyeld a légzését a mentők érkezéséig; légzéshiánynál kezdd meg a mellkaskompressziót (és ha képzett vagy és biztonságos, a befújást) a diszpécser iránymutatása szerint.</li>");
+  sendChunk("<li><b>Erős vérzés és sokk:</b> Nyomd le közvetlenül a vérző pontot tiszta gézzel/textillel, helyezz fel nyomókötést (ha átvérzik, tegyél rá újabb réteget, ne szedd le az elsőt), és fektesd le a sérültet. A sápadt, didergő, szapora pulzusú sérültet takard be, nyugtasd, és ne adj neki ételt vagy italt.</li>");
+  sendChunk("<li><b>Égés, forrázás és mozgásszervi sérülés:</b> Hűtsd az égett felületet hűvös (nem jeges) folyóvízzel 10–20 percig, távolítsd el a szoros ruhát/ékszert (kivéve, ami beleragadt), fedd steril/tiszta, nem szöszölő kendővel, és ne használj zsírt, olajat vagy lisztet. Törés vagy gerincgyanú esetén a sérültet ne mozgassuk feleslegesen, rögzítsük kényelmes, biztonságos helyzetben.</li>");
+  sendChunk("</ul><div class='sub-h'>7.3. Házi vészpatika és krónikus gyógyszerek</div><ul class='guide-list'>");
+  sendChunk("<li><b>Alap készlet:</b> Steril gézlapok, pólyák, ragtapasz, háromszögletű kendő, kézfertőtlenítő, sebfertőtlenítő, láz-/fájdalomcsillapító, elektrolit-/rehidrációs por, antihisztamin, kullancskiszedő és tartalék szemüveg/kontaktlencse-folyadék.</li>");
+  sendChunk("<li><b>Személyes gyógyszerek:</b> Tartsd nyilván a napi gyógyszereket, adagolást, allergiákat és vércsoportot; biztosíts legalább 7–14 napos tartalékot és papíralapú gyógyszerlistát áram- vagy hálózatkimaradás esetére.</li>");
+  sendChunk("</ul></div>");
+
+  sendChunk("<div class='chap-block'><h4 style='color:#ffa94d;'>8–9. Tűz, gázszivárgás, CO és szélsőséges időjárás</h4>");
+  sendChunk("<div class='sub-h'>8.1. Tűz, füst, gázszivárgás és szén-monoxid (CO)</div><ul class='guide-list'>");
+  sendChunk("<li><b>Füst és menekülés:</b> Tűznél a füst és a forró gázok felfelé szállnak — maradj alacsonyan a padló közelében, szükség esetén nedves textillel védd a légutakat, csukd be magad mögött az ajtókat (ez lassítja a tűz és a füst terjedését), ne használj liftet, és ha a ruha meggyullad, állj meg, feküdj le és gurulj (Stop, Drop and Roll).</li>");
+  sendChunk("<li><b>Gáz és CO:</b> Gázszag vagy szivárgás gyanúja esetén ne kapcsolj fel/le villanyt, ne húzz ki csatlakozót, ne használj öngyújtót/telefont a veszélyes térben, zárd el a gázcsapot, ha biztonságos, szellőztess, menj ki a szabadba és hívd a <b>112</b>-t. A CO színtelen, szagtalan és halálos: nyílt lángú vízmelegítőt, kazánt, kályhát, gázfőzőt, grillsütőt vagy aggregátort csak megfelelő légellátással, illetve kültéren üzemeltesd.</li>");
+  sendChunk("</ul><div class='sub-h'>9.1. Vihar, villámlás, árvíz, hőhullám és fagy</div><ul class='guide-list'>");
+  sendChunk("<li><b>Vihar és villámlás:</b> Húzódj zárt épületbe vagy zárt fémkarosszériás járműbe; kerüld a nyílt mezőt, vízfelületet, magas fákat, villámhárítót és fémszerkezeteket. Ha szabadban ér a vihar és nincs fedezék, guggolj le összezárt lábakkal, kezeket a térden/füleken — ne feküdj el a talajon.</li>");
+  sendChunk("<li><b>Árvíz és villámárvíz:</b> Soha ne hajts autóval és ne gyalogolj át áramló vagy ismeretlen mélységű vízben; az értékeket, iratokat és vegyszereket/üzemanyagot vidd magasabb szintre, áramtalaníts, ha biztonságos, és kövesd a hatósági evakuálást.</li>");
+  sendChunk("<li><b>Hőséghullám és extrém hideg:</b> Nagy melegben igyál rendszeresen vizet, kerüld a déli tűző napot, hűtsd a lakást (redőny/árnyékolás, éjszakai szellőztetés), és figyelj a hőguta/kiszáradás jeleire. Kemény fagyban rétegesen öltözz, védd a végtagokat, kerüld az alkoholt (gyorsítja a kihűlést), és figyeld a fagyás/kihűlés jeleit.</li>");
+  sendChunk("</ul></div></div>");
+
+  // 10, 12, 18: Otthoni onellatas
+  sendChunk("<div id='cat_self' class='chap-sec' style='margin-top:14px;'>");
+  sendChunk("<div class='chap-block'><h4>10. Ivóvíz, vízbiztonság és higiénia</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Mennyiség:</b> Tervezz legalább 3–7 napra napi 2–3 liter ivóvizet személyenként, plusz főzéshez és alapvető tisztálkodáshoz szükséges vizet (háziállatokra is számolva).</li>");
+  sendChunk("<li><b>Vízkezelés és higiénia:</b> Vészhelyzetben a zavaros vizet előbb szűrd át (pl. sűrű szövésű textilen/kávéfilteren), majd forrald legalább 1 percig (magasabban 3 percig), vagy használj jóváhagyott víztisztító tablettát/szűrőt. Vízkorlátozásnál tarts kézfertőtlenítőt, nedves törlőkendőt és szemeteszsákokat, hogy a higiénia ne romoljon le.</li>");
+  sendChunk("</ul></div>");
+
+  sendChunk("<div class='chap-block'><h4>12. Élelmiszerkészlet, tárolás és főzés áram nélkül</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Készletösszetétel:</b> Halmozz fel olyan tartós élelmiszereket, amelyeket amúgy is megeszel (rotációs elv): konzervek (hús, hal, hüvelyes, zöldség, gyümölcs), rizs, tészta, zabpehely, keksz, olajos magvak, mogyoróvaj, tartós tej/növényi ital, só, cukor, kávé/tea és bébiétel/speciális étrendi tétel, ha szükséges.</li>");
+  sendChunk("<li><b>Hűtőszekrény és főzés:</b> Áramszünetben tartsd csukva a hűtő és a fagyasztó ajtaját (a teli fagyasztó kb. 24–48 óráig tarthatja a hideget); a romlandó ételeket fogyaszd el először, és kétséges szag/állag esetén dobd ki. Főzéshez használj kempinggázfőzőt vagy szesztűzhelyet kizárólag jól szellőző helyen/kültéren, soha zárt szobában.</li>");
+  sendChunk("</ul></div>");
+
+  sendChunk("<div class='chap-block'><h4>18. Tartalék energia, világítás és fűtésmegőrzés</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Áramellátás és világítás:</b> Tarts feltöltött powerbankokat, tartalék elemeket/akkukat, és előnyben részesítsd a LED-es elemlámpákat/fejlámpákat a gyertyával szemben (kisebb tűzveszély). Ha aggregátort vagy napelemes rendszert használsz, tartsd be a terhelési határokat és a kültéri elhelyezést.</li>");
+  sendChunk("<li><b>Hőmegtartás:</b> Fűtéskiesésnél szűkítsd le a lakott teret egy jól szigetelt belső helyiségre, húzd be a függönyöket, tömítsd a huzatot, és rétegesen öltözz; kerüld a nem erre tervezett fűtőeszközöket.</li>");
+  sendChunk("</ul></div></div>");
+
+  // 14-16, 19: Kommunikacio & Tech
+  sendChunk("<div id='cat_comm' class='chap-sec' style='margin-top:14px;'>");
+  sendChunk("<div class='chap-block'><h4>14–16. Kommunikáció, rádió, Mesh és hálózatleállás</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Hálózat túlterhelése/leállása:</b> Krízishelyzetben a hanghívás gyakran akadozik — a rövid SMS/üzenet gyorsabban átjuthat, és érdemes kímélni a telefon akkumulátorát (repülőgép mód, ha épp nem keres hálózatot, sötét mód, alacsony fényerő).</li>");
+  sendChunk("<li><b>Rádió és Mesh (Meshtastic / MeshCore):</b> A hordozható/autós rádió (FM/katasztrófavédelmi/közszolgálati tájékoztatás) és a helyi LoRa Mesh csomópontok internet és mobilhálózat nélkül is működhetnek. Az EU868 sávban ügyelj a helyi szabályokra, a jó antenna-elhelyezésre, és arra, hogy adóteljesítmény mellett sose adj adást antenna nélkül.</li>");
+  sendChunk("</ul></div>");
+
+  sendChunk("<div class='chap-block'><h4>19. Sugárzásmérő működése, kalibráció és mérésértelmezés</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Működés és időzítés:</b> A Geiger-cső impulzusai megszakítással (`GPIO3`, `FALLING`) érkeznek a bekapcsolás utáni 4 másodperces stabilizálási idő leteltével; a pillanatnyi CPM becslés 5 másodperces ablakonként frissül, a naplózás pedig a beállított mérési időköz szerint (valamint a `spikeThreshold` elérésekor) történik.</li>");
+  sendChunk("<li><b>Átváltás, offset és kiugró érték:</b> A dózisteljesítményt a `CPM_TO_USVH` (`0,0057`) tényezővel és a `calibrationOffset` értékével számolja a rendszer. A Geiger-mérés statisztikai jellegű (alacsony impulzusszámnál előfordulhat véletlen ingadozás), ezért egyetlen kiugró pontot érdemes több méréssel és a környezet/mérőműszer állapotának ellenőrzésével összevetni.</li>");
+  sendChunk("</ul></div></div>");
+
+  // 6, 11, 20: Felkeszules & Evakuacio
+  sendChunk("<div id='cat_prep' class='chap-sec' style='margin-top:14px;'>");
+  sendChunk("<div class='chap-block'><h4>6. Családi vészhelyzeti terv és kapcsolattartás</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Találkozási pontok és szerepek:</b> Jelöljetek ki egy közeli (pl. szomszédos utca/park) és egy távolabbi (városon kívüli/rokonnál lévő) találkozási pontot arra az esetre, ha nem lehet hazamenni vagy nincs térerő.</li>");
+  sendChunk("<li><b>Elérhetőségek és speciális igények:</b> Írjátok fel papírra is a fontos telefonszámokat, a közös üzenetküldési/rádiós/Mesh-azonosítókat, és egyeztessétek a gyermekek, idősek, mozgáskorlátozottak vagy háziállatok ellátásának menetét.</li>");
+  sendChunk("</ul></div>");
+
+  sendChunk("<div class='chap-block'><h4>11. Evakuációs csomag („Go-Bag” / 72 órás táska)</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Gyorsan felkapható csomag:</b> Legyen könnyen hordozható (hátizsák), vízálló belső tasakokkal, és tartalmazzon legalább 72 órára elegendő ivóvizet, energiadús/konzerv ételt, gyógyszereket, másolatot a fontos okmányokról és némi készpénzt.</li>");
+  sendChunk("<li><b>Kiegészítők és ruha:</b> Elemlámpa + tartalék elem, powerbank + kábel, alap elsősegélycsomag, maszk/nedves kendő, váltás ruha, esővédő, takaró/hálózsák, többfunkciós szerszám, szemeteszsák és a saját jegyzetekben rögzített találkozási terv.</li>");
+  sendChunk("</ul></div>");
+
+  sendChunk("<div class='chap-block'><h4>20. Vészhelyzet utáni helyreállítás és tanulságok</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Biztonságos visszatérés és dokumentálás:</b> Csak hatósági engedéllyel vagy a veszély megszűnése után térj vissza, vizsgáld meg az épület/vezetékek épségét, és készíts fotókat a károkról biztosítási/kárenyhítési célból.</li>");
+  sendChunk("<li><b>Napló és készletfrissítés:</b> Mentsd le a `sugarzas.csv` naplót a későbbi elemzéshez, pótold a felhasznált vizet, élelmiszert, elemeket és gyógyszereket, majd frissítsd a családi tervet a tapasztalatok alapján.</li>");
+  sendChunk("</ul></div></div>");
+
+  // 13: Kisbolti utmutato
+  sendChunk("<div id='cat_shop' class='chap-sec' style='margin-top:14px;'>");
+  sendChunk("<div class='chap-block'><h4>13. Kisbolti és alapellátási bevásárló-útmutató</h4><ul class='guide-list'>");
+  sendChunk("<li><b>1. lépés – Víz és folyadék:</b> Palackozott víz, szénsavmentes ásványvíz, tartós ital/lé, elektrolit — ez az első, ami elfogy a polcokról.</li>");
+  sendChunk("<li><b>2. lépés – Kalória és fehérje főzés nélkül:</b> Húskonzerv, halkonzerv, bab-/csicseriborsó-konzerv, keksz/kétszersült, zabpehely, magvak, aszalt gyümölcs, olaj/mogyoróvaj.</li>");
+  sendChunk("<li><b>3. lépés – Higiénia, fény és energia:</b> Szappan, kézfertőtlenítő, WC-papír, szemeteszsák, gyertya/gyufa/öngyújtó, elemek, alap kötszer és némi készpénz (kártyaterminál-leállás esetére).</li>");
+  sendChunk("<li><b>Kerülendő:</b> Ne vásárolj romlandó árut túlzott mennyiségben áramszünet idején, és ne halmozz fel olyan élelmiszert, amit senki nem eszik meg.</li>");
+  sendChunk("</ul></div></div>");
+
+  // 16-20: Halado tudastar
+  sendChunk("<div id='cat_adv' class='chap-sec' style='margin-top:14px;'>");
+  sendChunk("<div class='chap-block'><h4>16–17. Haladó helyismeret, tájékozódás és ellenállóképesség</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Offline tájékozódás:</b> Tölts le offline térképeket (pl. saját környék és evakuációs útvonalak), ismerd a környék magasabb fekvésű pontjait, vízvételi/segélyhelyeit, és tarts kéznél iránytűt vagy papírtérképet is.</li>");
+  sendChunk("<li><b>Mentális teherbírás és közösség:</b> Elhúzódó zavar idején ossz be feladatokat, tartsatok reális napirendet, szűrjétek a rémhíreket, és segítsetek a szomszédoknak/rászorulóknak — a helyi összefogás az egyik legerősebb védőháló.</li>");
+  sendChunk("</ul></div>");
+
+  sendChunk("<div class='chap-block'><h4>18–20. Dózis, naplórotáció és rendszer-megbízhatóság</h4><ul class='guide-list'>");
+  sendChunk("<li><b>Dózisteljesítmény vs. összegyűjtött dózis:</b> A `µSv/h` pillanatnyi dózisteljesítményt mutat (mennyire erős a sugárzás adott órában); az összegyűjtött dózis az eltelt idővel együtt értelmezhető, és a `0,00 – 0,30 µSv/h` sáv a szokásos természetes háttértartomány.</li>");
+  sendChunk("<li><b>Naplórotáció és tárhely:</b> A rendszer a LittleFS tárhelyen a `sugarzas.csv` fájlba ír, és a beállított felső keret (`maxLogBytes`, legfeljebb 1536 KB) közelében a legrégebbi kb. 20%-ot rotálja (legalább 10 perces cooldown mellett), ezért érdemes nagyobb esemény után CSV-mentést készíteni.</li>");
+  sendChunk("</ul></div></div>");
+
+  // Mind (6-20)
+  sendChunk("<div id='cat_all' class='chap-sec' style='margin-top:14px;'>");
+  sendChunk("<div class='chap-block'><h4>Összesített tudástár (6–20)</h4><ul class='guide-list'>");
+  sendChunk("<li><b>6, 11, 20 – Felkészülés, csomag és helyreállítás:</b> Családi találkozási pontok és tartalék elérhetőségek, 72 órás evakuációs táska, valamint a veszély elmúltával biztonságos visszatérés, CSV-mentés és készletpótlás.</li>");
+  sendChunk("<li><b>7–9 – Vészhelyzetek:</b> Életveszély/tűz/gáz/CO/súlyos sérülés esetén azonnal <b>112</b>; sugárzásnál zárt/masszív tér, szellőzés leállítása és ruhacsere/mosakodás kinti tartózkodás után; vihar és árvíz idején biztonságos menedék és áramló víz kerülése.</li>");
+  sendChunk("<li><b>10, 12, 13, 18 – Önellátás és ellátás:</b> Legalább 3–7 napra víz (forralás/szűrés szükség esetén), főzés nélkül is ehető tartós élelmiszer, tudatos kisbolti bevásárlás, valamint tartalék világítás, energia és hőmegőrzés.</li>");
+  sendChunk("<li><b>14–19 – Kommunikáció, tájékozódás és mérőműszer:</b> Rövid üzenetek/rádió/Mesh hálózatleállásnál, offline térképek és közösségi összefogás, valamint a Geiger-mérő (`GPIO3`, `0,0057` faktor, `0,900 µSv/h` alapértelmezett küszöb) és a CSV-napló helyes értelmezése.</li>");
+  sendChunk("</ul></div></div>");
+
+  sendChunk("</div>"); // temakorok card
+
+  // Sajat Meshtastic / MeshCore es vesz-jegyzetek
+  sendChunk("<div class='card'><h3 style='margin:0 0 4px 0;'>Saját Meshtastic / MeshCore és vész-jegyzetek</h3>");
+  sendChunk("<div style='font-size:13px;opacity:0.8;margin-bottom:8px;'>Mentés után a LittleFS tárhelyen (/mesh_notes.txt) marad.</div>");
+  sendChunk("<form method='POST' action='/save_notes' style='display:flex;flex-direction:column;gap:10px;'>");
+  sendChunk("<textarea name='notes' rows='5' style='width:100%;box-sizing:border-box;'>" + escapeHtml(meshNotes) + "</textarea>");
+  sendChunk("<div><button type='submit' style='padding:9px 16px;background:#28a745;color:white;font-weight:bold;'>Jegyzetek mentése</button></div>");
+  sendChunk("</form></div>");
+
+  streamClassificationTable();
+
+  sendChunk("</div>"); // wrapper
+  sendChunk("<script>");
+  sendChunk("const quickTips={");
+  sendChunk("power_net:'<b>Áram- és internetszünet:</b> Használj LED-elemlámpát nyílt láng helyett, kíméld a telefon és a powerbank akkumulátorát, őrizd meg a hűtő hidegét, és tájékozódj akkumulátoros/autós rádióból vagy helyi Mesh/üzenőcsatornákon.',");
+  sendChunk("rad_meter:'<b>Sugárzást jelez a mérőműszer:</b> Ellenőrizd, hogy nem csak átmeneti ingadozásról vagy műszerhatásról van-e szó; tartós vagy magas értéknél húzódj odébb, zárt/masszív térben tartózkodj, és figyeld a hivatalos (112 / katasztrófavédelmi) tájékoztatást.',");
+  sendChunk("no_water:'<b>Nincs vezetékes ivóvíz:</b> Csak palackozott vagy biztonságos forrásból származó vizet igyál; kétséges vizet szűrés után forralj fel vagy fertőtleníts, és használd a tartalék vizeket.',");
+  sendChunk("flood:'<b>Árvíz közeledik:</b> Ne hajts és ne gyalogolj át áramló vízben; az értékeket, iratokat és veszélyes anyagokat vidd magasabb szintre, áramtalaníts ha biztonságos, és kövesd az evakuálási utasításokat.',");
+  sendChunk("co_alarm:'<b>Megszólalt a CO-riasztó:</b> Azonnal nyiss ablakot/ajtót, kapcsold ki a gázkészülékeket, menj ki a szabad levegőre, és ha bárkinél rosszullét jelentkezik, hívd a 112-t.',");
+  sendChunk("no_mobile:'<b>Napok óta nincs mobilhálózat:</b> Használj rövid üzeneteket vagy Mesh/rádiókapcsolatot, állapodjatok meg előre fix találkozási pontban és időpontban, és tartsd szemmel a hivatalos tájékoztatást.',");
+  sendChunk("home_fire:'<b>Tűz ütött ki a lakásban:</b> Füstben maradj alacsonyan a padló közelében, csukd be magad mögött az ajtót, ha lehetséges, hagyd el az épületet, ne használj liftet, és hívd a 112-t.'");
+  sendChunk("};");
+  sendChunk("function showQuick(k){const box=document.getElementById('quickBox');if(!box)return;if(k==='hide'){box.style.display='none';return;}box.innerHTML=quickTips[k]||'';box.style.display='block';}");
+  sendChunk("function showChap(id,btn){document.querySelectorAll('.chap-sec').forEach(s=>s.classList.remove('active'));document.querySelectorAll('.cat-btn').forEach(b=>b.classList.remove('active'));const el=document.getElementById(id);if(el)el.classList.add('active');if(btn)btn.classList.add('active');}");
+  sendChunk("function isLight(){return localStorage.getItem('geigerLightMode')==='1';}");
+  sendChunk("if(isLight())document.body.classList.add('light');");
+  sendChunk("</script></body></html>");
+  server.sendContent("");
+}
+
+void handleSettings() {
+  bool connected = (WiFi.status() == WL_CONNECTED);
+  int rssi = connected ? WiFi.RSSI() : -127;
+  String sigClass = (rssi >= -67) ? "sig-good" : ((rssi >= -80) ? "sig-mid" : "sig-bad");
+  String sigLabel = !connected ? "Nincs kapcsolat" : ((rssi >= -67) ? "Jó" : ((rssi >= -80) ? "Közepes" : "Gyenge"));
+
+  size_t totalFs = LittleFS.totalBytes();
+  size_t usedFs = LittleFS.usedBytes();
+  size_t totalKb = totalFs / 1024UL;
+  size_t usedKb = usedFs / 1024UL;
+  int usedPct = (totalFs > 0) ? (int)((usedFs * 100ULL) / totalFs) : 0;
+
+  size_t logBytes = 0;
+  if (LittleFS.exists("/sugarzas.csv")) {
+    File f = LittleFS.open("/sugarzas.csv", "r");
+    if (f) {
+      logBytes = f.size();
+      f.close();
+    }
+  }
+  size_t logKb = logBytes / 1024UL;
+  size_t rotKb = maxLogBytes / 1024UL;
+
+  streamHeadAndStyle(currentHostname + " - Beállítások és Állapot");
+  sendChunk("</head><body>");
+  sendChunk("<div id='alertBanner'>KIUGRÓ SUGÁRZÁSI ÉRTÉK ÉSZLELVE!</div>");
+
+  // Fejlec
+  sendChunk("<div style='width:98%;max-width:1240px;margin:0 auto 14px auto;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;'>");
+  sendChunk("<h2 style='margin:0;'>Beállítások és Állapot</h2>");
+  sendChunk("<div style='display:flex;gap:10px;flex-wrap:wrap;'>");
+  sendChunk("<button id='themeBtn' onclick='toggleTheme()' style='padding:9px 14px;background:#495057;color:white;font-size:13px;'>Világos mód</button>");
+  sendChunk("<button onclick=\"window.location.href='/'\" style='padding:9px 16px;background:#007BFF;color:white;font-size:14px;font-weight:bold;'>Kezdőképernyő</button></div></div>");
+
+  sendChunk("<div style='width:98%;max-width:1240px;margin:0 auto;display:flex;flex-direction:column;gap:14px;'>");
+
+  // 1. Rendszer, tarhely es diagnosztika
+  sendChunk("<div class='card'><h3 style='margin:0 0 8px 0;'>Rendszer, tárhely és diagnosztika (ESP32-C3)</h3>");
+  sendChunk("<div style='font-size:13px;'><b>Belső Flash Tárhely (LittleFS):</b> Használatban: <b>" + String(usedKb) + " KB</b> / " + String(totalKb) + " KB (" + String(usedPct) + "%) | <b>Napló:</b> " + String(logKb) + " KB (rotáció: " + String(rotKb) + " KB / -20%)</div>");
+  sendChunk("<div class='prog-wrap'><div class='prog-fill' style='width:" + String(usedPct) + "%;'></div></div>");
+  sendChunk("<ul class='guide-list' style='margin-top:8px;'>");
+  sendChunk("<li><b>Szabad RAM (Free Heap):</b> " + String(ESP.getFreeHeap()) + " B | <b>ESP32-C3 SoC hőmérséklet:</b> " + String(temperatureRead(), 1) + " °C | <b>Utolsó CPM:</b> " + String(lastCpm) + "</li>");
+  sendChunk("<li><b>Detektor bemenet:</b> GPIO" + String(GEIGER_PIN) + " | <b>LED pin:</b> GPIO" + String(STATUS_LED_PIN) + " | <b>Indítási késleltetés:</b> " + String(STARTUP_DELAY_MS / 1000UL) + " mp | <b>Utolsó újraindítás:</b> " + escapeHtml(getResetReasonText()) + "</li>");
+  sendChunk("</ul></div>");
+
+  // 2. sor: 3 kartya
+  sendChunk("<div class='grid-3'>");
+
+  // Adatok & Riaszto Teszt
+  sendChunk("<div class='card' style='text-align:center;'><h3 style='margin:0 0 12px 0;'>Adatok &amp; Riasztó Teszt</h3>");
+  sendChunk("<div style='display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-bottom:8px;'>");
+  sendChunk("<button onclick=\"window.location.href='/data.csv'\" style='padding:9px 14px;background:#0d6efd;color:white;font-weight:bold;'>CSV Letöltése</button>");
+  sendChunk("<button onclick=\"runAction('/action?cmd=measure_now')\" style='padding:9px 14px;background:#17a2b8;color:white;font-weight:bold;'>Azonnali Teszt Mérés</button></div>");
+  sendChunk("<div style='display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-bottom:8px;'>");
+  sendChunk("<button onclick=\"ensureAudio();playSirenAlarm();\" style='padding:9px 14px;background:#e83e8c;color:white;font-weight:bold;'>Hang teszt</button>");
+  sendChunk("<button onclick=\"runAction('/action?cmd=ui_alert')\" style='padding:9px 14px;background:#fd7e14;color:white;font-weight:bold;'>Kijelző figyelmeztetés</button></div>");
+  sendChunk("<div style='display:flex;gap:8px;justify-content:center;flex-wrap:wrap;'>");
+  sendChunk("<button onclick=\"if(confirm('Biztosan törlöd a teljes naplót?')) runAction('/action?cmd=clear_log');\" style='padding:9px 14px;background:#dc3545;color:white;font-weight:bold;'>Napló Törlése</button></div></div>");
+
+  // Meresi Idokoz
+  sendChunk("<div class='card' style='text-align:center;'><h3 style='margin:0 0 12px 0;'>Mérési Időköz (" + String(measureIntervalMinutes) + " perc)</h3>");
+  sendChunk("<form method='POST' action='/save' style='display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;'>");
+  sendChunk("<input type='number' name='interval' min='1' max='1440' value='" + String(measureIntervalMinutes) + "' style='width:85px;text-align:center;'>");
+  sendChunk("<span>perc</span>");
+  sendChunk("<button type='submit' style='padding:9px 16px;background:#0d6efd;color:white;font-weight:bold;'>Mentés</button></form></div>");
+
+  // Kiugro Kuszob
+  sendChunk("<div class='card' style='text-align:center;'><h3 style='margin:0 0 12px 0;'>Kiugró Küszöb (" + String(spikeThreshold, 3) + " µSv/h)</h3>");
+  sendChunk("<form method='POST' action='/save' style='display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;'>");
+  sendChunk("<input type='text' name='threshold' value='" + String(spikeThreshold, 3) + "' style='width:95px;text-align:center;'>");
+  sendChunk("<span>µSv/h</span>");
+  sendChunk("<button type='submit' style='padding:9px 16px;background:#dc3545;color:white;font-weight:bold;'>Mentés</button></form></div>");
+
+  sendChunk("</div>"); // grid-3 end
+
+  // 3. sor: 3 kartya
+  sendChunk("<div class='grid-3'>");
+
+  // Riasztasi LED Idotartam
+  sendChunk("<div class='card' style='text-align:center;'><h3 style='margin:0 0 12px 0;'>Riasztási LED Időtartam (" + String(spikeLedMinutes) + " perc)</h3>");
+  sendChunk("<form method='POST' action='/save' style='display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;'>");
+  sendChunk("<input type='number' name='ledmin' min='0' max='1440' value='" + String(spikeLedMinutes) + "' style='width:85px;text-align:center;'>");
+  sendChunk("<span>perc (0=ki)</span>");
+  sendChunk("<button type='submit' style='padding:9px 16px;background:#d63384;color:white;font-weight:bold;'>Mentés</button></form></div>");
+
+  // Kalibracios Offset
+  sendChunk("<div class='card' style='text-align:center;'><h3 style='margin:0 0 12px 0;'>Kalibrációs Offset (" + String(calibrationOffset, 3) + " µSv/h)</h3>");
+  sendChunk("<form method='POST' action='/save' style='display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;'>");
+  sendChunk("<input type='text' name='offset' value='" + String(calibrationOffset, 3) + "' style='width:95px;text-align:center;'>");
+  sendChunk("<span>µSv/h</span>");
+  sendChunk("<button type='submit' style='padding:9px 16px;background:#6f42c1;color:white;font-weight:bold;'>Mentés</button></form></div>");
+
+  // Eszkoznev
+  sendChunk("<div class='card' style='text-align:center;'><h3 style='margin:0 0 12px 0;'>Eszköznév</h3>");
+  sendChunk("<form method='POST' action='/save' style='display:flex;flex-direction:column;gap:8px;align-items:center;'>");
+  sendChunk("<input type='text' name='hostname' value='" + escapeHtml(currentHostname) + "' style='width:90%;max-width:240px;text-align:center;'>");
+  sendChunk("<button type='submit' style='padding:9px 16px;background:#17a2b8;color:white;font-weight:bold;'>Mentés &amp; Újraindítás</button></form></div>");
+
+  sendChunk("</div>"); // grid-3 end
+
+  // 4. sor: Grafikon idotartam (X ora)
+  sendChunk("<div class='card' style='text-align:center;'><h3 style='margin:0 0 12px 0;'>Grafikon Időtartam (" + String(chartHours) + " óra)</h3>");
+  sendChunk("<form method='POST' action='/save' style='display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;'>");
+  sendChunk("<input type='number' name='charthours' min='1' max='168' value='" + String(chartHours) + "' style='width:85px;text-align:center;'>");
+  sendChunk("<span>óra (pl. 8 vagy 12)</span>");
+  sendChunk("<button type='submit' style='padding:9px 16px;background:#20c997;color:#111;font-weight:bold;'>Mentés</button></form></div>");
+
+  // Wi-Fi Halozat Valtasa
+  sendChunk("<div class='card' style='text-align:center;'><h3 style='margin:0 0 10px 0;'>Wi-Fi Hálózat Váltása</h3>");
+  sendChunk("<div style='background:rgba(255,255,255,0.04);padding:10px;border-radius:8px;margin-bottom:12px;font-size:13px;'>");
+  sendChunk("Kapcsolt hálózat: <b>" + escapeHtml(connected ? WiFi.SSID() : currentSsid) + "</b> &nbsp; Jelerősség: <b>" + String(rssi) + " dBm</b> &nbsp; ");
+  sendChunk("<span class='sig-badge " + sigClass + "'>" + escapeHtml(sigLabel) + "</span></div>");
+  sendChunk("<form method='POST' action='/save' style='display:flex;gap:10px;justify-content:center;align-items:center;flex-wrap:wrap;'>");
+  sendChunk("<input type='text' name='ssid' value='" + escapeHtml(currentSsid) + "' placeholder='Wi-Fi SSID' style='min-width:220px;'>");
+  sendChunk("<input type='password' name='pass' value='" + escapeHtml(currentPass) + "' placeholder='Wi-Fi jelszó' style='min-width:220px;'>");
+  sendChunk("<button type='submit' style='padding:9px 16px;background:#28a745;color:white;font-weight:bold;'>Mentés &amp; Újraindítás</button></form></div>");
+
+  // Kiugro (HIGH) ertekek felsorolasa
+  sendChunk("<div class='card'><h3 style='margin:0 0 6px 0;'>Kiugró (HIGH) értékek felsorolása</h3>");
+  sendChunk("<div style='font-size:13px;opacity:0.85;margin-bottom:6px;'>A naplóban HIGH jelöléssel rögzített kiugró mérések listája:</div>");
+  sendChunk("<ul id='highList' class='spike-list'><li>Betöltés...</li></ul></div>");
+
+  sendChunk("</div>"); // wrapper end
+
+  sendChunk("<script>");
+  streamAlarmAndBannerScript();
+  sendChunk("function isLight(){return localStorage.getItem('geigerLightMode')==='1';}");
+  sendChunk("function applyTheme(){const l=isLight();document.body.classList.toggle('light',l);const b=document.getElementById('themeBtn');if(b)b.innerText=l?'Sötét mód':'Világos mód';}");
+  sendChunk("function toggleTheme(){localStorage.setItem('geigerLightMode',isLight()?'0':'1');applyTheme();}");
+  sendChunk("function runAction(url){fetch(url).then(r=>r.text()).then(t=>{if(url.indexOf('ui_alert')!==-1)showScreenWarning('TESZT FIGYELMEZTETÉS (2 mp)',false);setTimeout(()=>location.reload(),300);});}");
+  sendChunk("fetch('/data.csv').then(r=>r.text()).then(t=>{const lines=t.trim().split('\\n').slice(1);const ul=document.getElementById('highList');const highs=[];lines.forEach(l=>{const p=l.split(';');if(p.length>=3&&p[2].trim()==='HIGH'){highs.push(p[0]+' — '+parseFloat(p[1]).toFixed(3)+' µSv/h');}});if(!ul)return;if(highs.length===0){ul.innerHTML='<li>Még nincs rögzített kiugró (HIGH) mérés.</li>';}else{ul.innerHTML=highs.reverse().map(x=>'<li>'+x+'</li>').join('');}}).catch(()=>{});");
+  sendChunk("applyTheme();</script></body></html>");
+  server.sendContent("");
+}
+
+void handleSave() {
+  bool needRestart = false;
+  if (server.hasArg("hostname")) {
+    String nh = sanitizeHostname(server.arg("hostname"));
+    if (nh != currentHostname) {
+      currentHostname = nh;
+      saveHostname(currentHostname);
+      needRestart = true;
+    }
+  }
+  if (server.hasArg("ssid") && server.hasArg("pass")) {
+    String ns = server.arg("ssid");
+    String np = server.arg("pass");
+    ns.trim();
+    np.trim();
+    if (ns != currentSsid || np != currentPass) {
+      currentSsid = ns;
+      currentPass = np;
+      saveConfig(currentSsid, currentPass);
+      needRestart = true;
+    }
+  }
+  if (server.hasArg("interval")) {
+    int iv = server.arg("interval").toInt();
+    if (iv >= 1 && iv <= 1440) {
+      measureIntervalMinutes = iv;
+      saveInterval(iv);
+    }
+  }
+  if (server.hasArg("offset")) {
+    String s = server.arg("offset");
+    s.trim();
+    s.replace(',', '.');
+    float val = s.toFloat();
+    if (!isnan(val) && val >= -50.0f && val <= 50.0f) {
+      calibrationOffset = val;
+      saveOffset(val);
+    }
+  }
+  if (server.hasArg("threshold")) {
+    String s = server.arg("threshold");
+    s.trim();
+    s.replace(',', '.');
+    float val = s.toFloat();
+    if (!isnan(val) && val >= 0.0f && val <= 1000.0f) {
+      spikeThreshold = val;
+      saveThreshold(val);
+    }
+  }
+  if (server.hasArg("ledmin")) {
+    int lm = server.arg("ledmin").toInt();
+    if (lm >= 0 && lm <= 1440) {
+      spikeLedMinutes = lm;
+      saveLedMinutes(lm);
+    }
+  }
+  if (server.hasArg("charthours")) {
+    int ch = server.arg("charthours").toInt();
+    if (ch >= 1 && ch <= 168) {
+      chartHours = ch;
+      saveChartHours(ch);
+    }
+  }
+  server.sendHeader("Location", "/settings");
+  server.send(303);
+  if (needRestart) {
+    delay(300);
+    ESP.restart();
+  }
+}
+
+void handleSaveNotes() {
+  if (server.hasArg("notes")) {
+    saveMeshNotes(server.arg("notes"));
+  }
+  server.sendHeader("Location", "/guide");
+  server.send(303);
+}
+
+void handleAction() {
+  String cmd = server.arg("cmd");
+  if (cmd == "measure_now") {
+    logMeasurement();
+    server.send(200, "text/plain", "OK");
+  } else if (cmd == "ui_alert") {
+    uiAlertTriggerCount++;
+    triggerLedTest2Sec();
+    server.send(200, "text/plain", "OK");
+  } else if (cmd == "clear_log") {
+    File f = LittleFS.open("/sugarzas.csv", "w");
+    if (f) {
+      f.println("Idobelyeg;Dose_uSv_h;Flag");
+      f.close();
+    }
+    measureCount = 0;
+    alertCount = 0;
+    server.send(200, "text/plain", "OK");
+  } else {
+    server.send(400, "text/plain", "Unknown cmd");
+  }
+}
+
+void handleDataCsv() {
+  server.sendHeader("Content-Disposition", "attachment; filename=\"sugarzas.csv\"");
+  server.sendHeader("Cache-Control", "no-cache");
+
+  if (!LittleFS.exists("/sugarzas.csv")) {
+    server.send(200, "text/csv; charset=utf-8", "Idobelyeg;Dose_uSv_h;Flag\n");
+    return;
+  }
+  File f = LittleFS.open("/sugarzas.csv", "r");
+  if (!f) {
+    server.send(500, "text/plain", "Naplo megnyitasi hiba");
+    return;
+  }
+  server.streamFile(f, "text/csv; charset=utf-8");
+  f.close();
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  bootTimeMs = millis();
+
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  setStatusLedPhysical(false);
+
+  // Tiszta INPUT mod a GPIO 5-on (az ESP32-C3 nem ad hozza belso felhuzo feszultseget)
+  pinMode(GEIGER_PIN, INPUT);
+  attachInterrupt(digitalPinToInterrupt(GEIGER_PIN), onGeigerPulse, FALLING);
+
+  if (!LittleFS.begin(true)) {
+    Serial.println("LittleFS inicializalasi hiba!");
+  } else {
+    initSafeLogQuota();
+    if (!LittleFS.exists("/sugarzas.csv")) {
+      File f = LittleFS.open("/sugarzas.csv", "w");
+      if (f) {
+        f.println("Idobelyeg;Dose_uSv_h;Flag");
+        f.close();
+      }
+    }
+  }
+
+  loadConfig();
+  loadHostname();
+  loadInterval();
+  loadOffset();
+  loadThreshold();
+  loadLedMinutes();
+  loadChartHours();
+  loadMeshNotes();
+
+  WiFi.setHostname(currentHostname.c_str());
+  WiFi.mode(WIFI_STA);
+  if (currentSsid.length() > 0) {
+    WiFi.begin(currentSsid.c_str(), currentPass.c_str());
+    unsigned long startAttempt = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000UL) {
+      delay(250);
+      Serial.print(".");
+    }
+    Serial.println();
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("Wi-Fi csatlakozva, IP: ");
+    Serial.println(WiFi.localIP());
+    configTime(gmtOffset_sec, daylightOffset_sec, "pool.ntp.org", "time.nist.gov");
+  } else {
+    Serial.println("Wi-Fi nem csatlakozott, AP mod inditasa...");
+    WiFi.softAP(currentHostname.c_str());
+    Serial.print("AP IP: ");
+    Serial.println(WiFi.softAPIP());
+  }
+
+  server.on("/", handleRoot);
+  server.on("/guide", handleGuide);
+  server.on("/settings", handleSettings);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/save_notes", HTTP_POST, handleSaveNotes);
+  server.on("/action", handleAction);
+  server.on("/data.csv", handleDataCsv);
+  server.on("/ping", handlePing);
+  server.on("/manifest.json", handleManifest);
+  server.on("/icon.svg", handleIcon);
+  server.begin();
+
+  // 4 masodperces indulasi kesleltetes a detektor/panel stabilizalodasahoz
+  delay(STARTUP_DELAY_MS);
+
+  noInterrupts();
+  pulseCounter = 0;
+  interrupts();
+
+  unsigned long settledNow = millis();
+  lastWindowCalcTime = settledNow;
+  lastMeasureTime = settledNow;
+  lastPollSampleTime = settledNow;
+
+  Serial.printf("Webszerver elindult a GPIO%d (INPUT, FALLING) bemeneten (4 mp kesleltetes kesz, kuszob: %.3f uSv/h).\n",
+                GEIGER_PIN, spikeThreshold);
+}
+
+void loop() {
+  server.handleClient();
+  updateSpikeLed();
+  updateGeigerRate();
+  checkContinuousStream();
+
+  if (isStartupSettled()) {
+    unsigned long nowMs = millis();
+    if (nowMs - lastMeasureTime >= getIntervalMs()) {
+      lastMeasureTime = nowMs;
+      logMeasurement();
+    }
+  }
+
+  yield();
+}
